@@ -11,3 +11,6 @@ __pycache__/
 
 # Jupyter notebooks cache
 .ipynb_checkpoints/
+
+# Local replay database
+/replay.sqlite3
