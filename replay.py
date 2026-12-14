@@ -1,6 +1,7 @@
-"""Replay a fictional breakout for one asset using only the Python standard library."""
+"""Replay a one-asset breakout from CSV files using the Python standard library."""
 
 import argparse
+import csv
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ HALF_SPREAD = 2
 SLIPPAGE = 3
 FEE = 10
 BAR_LENGTH = timedelta(minutes=5)
+SAMPLE_DIR = Path(__file__).resolve().parent
 
 
 def euros(cents):
@@ -48,23 +50,63 @@ class Portfolio:
     shares: int = 0
 
 
-# Prices are integer cents. The sample timestamps use Paris winter time.
-SAMPLE_BARS = [
-    Bar(datetime.fromisoformat(timestamp), opening, high, close)
-    for timestamp, opening, high, close in [
-        ("2026-01-05T09:00:00+01:00", 9950, 10000, 9970),
-        ("2026-01-05T09:05:00+01:00", 9970, 9990, 9980),
-        ("2026-01-06T09:00:00+01:00", 9980, 10040, 10030),
-        ("2026-01-06T09:05:00+01:00", 10045, 10075, 10060),
-        ("2026-01-06T09:10:00+01:00", 10060, 10110, 10100),
-    ]
-]
-SAMPLE_HEADLINES = [
-    Headline(
-        datetime.fromisoformat("2026-01-06T09:03:00+01:00"),
-        "Fictional Example Co. delays its earnings release.",
-    )
-]
+def csv_rows(path, columns):
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source, strict=True)
+        header = reader.fieldnames or []
+        if len(set(header)) != len(header):
+            raise ValueError(f"{path}: duplicate CSV column names in header")
+        if any(column not in header for column in columns):
+            raise ValueError(f"{path}: expected CSV columns {', '.join(columns)}")
+        for row in reader:
+            location = f"{path}, line {reader.line_num}"
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError(f"{location}: row has a different number of values than the header")
+            yield location, row
+
+
+def parse_timestamp(value):
+    timestamp = datetime.fromisoformat(value)
+    if timestamp.utcoffset() is None:
+        raise ValueError("timestamps need a UTC offset such as +01:00")
+    return timestamp
+
+
+def load_bars(path):
+    bars = []
+    columns = ("opened_at", "open_cents", "high_cents", "close_cents")
+    for location, row in csv_rows(path, columns):
+        try:
+            bar = Bar(
+                opened_at=parse_timestamp(row["opened_at"]),
+                open=int(row["open_cents"]),
+                high=int(row["high_cents"]),
+                close=int(row["close_cents"]),
+            )
+        except ValueError as error:
+            raise ValueError(f"{location}: {error}") from error
+        if min(bar.open, bar.close) <= 0 or bar.high < max(bar.open, bar.close):
+            raise ValueError(f"{location}: prices must be positive and high must cover open and close")
+        if bars and bar.opened_at < bars[-1].closed_at:
+            raise ValueError(f"{location}: price bars must be in time order and cannot overlap")
+        bars.append(bar)
+    if not bars:
+        raise ValueError(f"{path}: expected at least one price bar")
+    return bars
+
+
+def load_headlines(path):
+    headlines = []
+    for location, row in csv_rows(path, ("available_at", "text")):
+        try:
+            available_at = parse_timestamp(row["available_at"])
+        except ValueError as error:
+            raise ValueError(f"{location}: {error}") from error
+        text = row["text"].strip()
+        if not text:
+            raise ValueError(f"{location}: headline text is empty")
+        headlines.append(Headline(available_at, text))
+    return headlines
 
 
 def replay(bars, headlines, record, *, scripted_buy=False):
@@ -88,7 +130,16 @@ def replay(bars, headlines, record, *, scripted_buy=False):
         for name in pending_buys:
             portfolio = portfolios[name]
             price = bar.open + HALF_SPREAD + SLIPPAGE
-            portfolio.cash -= price + FEE
+            total_cost = price + FEE
+            if total_cost > portfolio.cash:
+                record(
+                    bar.opened_at, "unfilled",
+                    f"{name} has {euros(portfolio.cash)} cash and needs {euros(total_cost)} to buy.",
+                    portfolio=name, reason="insufficient_cash",
+                    cash_cents=portfolio.cash, required_cents=total_cost,
+                )
+                continue
+            portfolio.cash -= total_cost
             portfolio.shares += 1
             record(
                 bar.opened_at, "fill",
@@ -119,7 +170,7 @@ def replay(bars, headlines, record, *, scripted_buy=False):
             reason = "The breakout rule calls for one share."
             if name == "scripted" and latest_headline and not scripted_buy:
                 target = portfolio.shares
-                reason = "The scripted decision skips this breakout after seeing the sample headline."
+                reason = "The scripted decision skips this breakout after seeing a headline."
             elif name == "scripted" and scripted_buy:
                 reason = "The scripted decision allows this breakout."
             buy = target > portfolio.shares
@@ -150,9 +201,23 @@ def replay(bars, headlines, record, *, scripted_buy=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--prices", type=Path, default=SAMPLE_DIR / "prices.csv",
+        help="price CSV with time-ordered five-minute bars in market-local time and integer cents",
+    )
+    parser.add_argument(
+        "--headlines", type=Path, default=SAMPLE_DIR / "headlines.csv",
+        help="headline CSV with availability timestamps",
+    )
     parser.add_argument("--db", default="replay.sqlite3", help="SQLite file to retain replay runs")
     parser.add_argument("--scripted-buy", action="store_true", help="Let both portfolios buy")
     args = parser.parse_args()
+    try:
+        bars = load_bars(args.prices)
+        headlines = load_headlines(args.headlines)
+    except (OSError, ValueError, csv.Error) as error:
+        parser.error(str(error))
+
     database = args.db if args.db == ":memory:" else Path(args.db).expanduser()
     with sqlite3.connect(database) as connection:
         connection.execute("PRAGMA foreign_keys = ON")
@@ -182,11 +247,11 @@ def main():
                 (run_id, at.isoformat(), kind, message, json.dumps(details)),
             )
 
-        replay(SAMPLE_BARS, SAMPLE_HEADLINES, record, scripted_buy=args.scripted_buy)
+        replay(bars, headlines, record, scripted_buy=args.scripted_buy)
 
     print(f"Replay {run_id} | Each portfolio starts with {euros(STARTING_CASH)}")
     for at, kind, message in connection.execute(
-        "SELECT event_time, kind, message FROM events WHERE run_id = ? ORDER BY event_time, id",
+        "SELECT event_time, kind, message FROM events WHERE run_id = ? ORDER BY julianday(event_time), id",
         (run_id,),
     ):
         print(f"{at}  {kind:>12}  {message}")
