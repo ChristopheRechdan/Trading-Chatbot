@@ -5,8 +5,9 @@ import csv
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
+from itertools import groupby
 from pathlib import Path
 
 
@@ -15,6 +16,8 @@ HALF_SPREAD = 2
 SLIPPAGE = 3
 FEE = 10
 BAR_LENGTH = timedelta(minutes=5)
+EXIT_TIME = time(17, 25)  # The fictional session ends at 17:30 market-local time.
+HEADLINE_WINDOW = timedelta(minutes=30)
 SAMPLE_DIR = Path(__file__).resolve().parent
 
 
@@ -48,6 +51,7 @@ class Headline:
 class Portfolio:
     cash: int = STARTING_CASH
     shares: int = 0
+    entry_cost: int = 0  # Includes the buy fee.
 
 
 def csv_rows(path, columns):
@@ -109,86 +113,147 @@ def load_headlines(path):
     return headlines
 
 
-def replay(bars, headlines, record, *, scripted_buy=False):
+def fill_buy(name, portfolio, bar, record):
+    price = bar.open + HALF_SPREAD + SLIPPAGE
+    total_cost = price + FEE
+    if total_cost > portfolio.cash:
+        record(
+            bar.opened_at, "unfilled",
+            f"{name} has {euros(portfolio.cash)} cash and needs {euros(total_cost)} to buy.",
+            portfolio=name, side="buy", reason="insufficient_cash",
+            cash_cents=portfolio.cash, required_cents=total_cost,
+        )
+        return
+    portfolio.cash -= total_cost
+    portfolio.shares = 1
+    portfolio.entry_cost = total_cost
+    record(
+        bar.opened_at, "fill",
+        f"{name} bought 1 share at {euros(price)} with a {euros(FEE)} fee.",
+        portfolio=name, side="buy", shares=1, open_cents=bar.open, price_cents=price,
+        half_spread_cents=HALF_SPREAD, slippage_cents=SLIPPAGE,
+        fee_cents=FEE, cash_cents=portfolio.cash,
+    )
+
+
+def sell_at_exit(name, portfolio, bar, record):
+    price = bar.open - HALF_SPREAD - SLIPPAGE
+    proceeds = price - FEE
+    if price <= 0 or portfolio.cash + proceeds < 0:
+        record(
+            bar.opened_at, "unfilled",
+            f"{name} cannot cover the exit costs at this price. The share remains open.",
+            portfolio=name, side="sell", reason="exit_costs", open_cents=bar.open,
+        )
+        return
+    profit = proceeds - portfolio.entry_cost
+    portfolio.cash += proceeds
+    portfolio.shares = 0
+    portfolio.entry_cost = 0
+    result = "gained" if profit >= 0 else "lost"
+    record(
+        bar.opened_at, "fill",
+        f"{name} sold 1 share at {euros(price)}, received {euros(proceeds)} after the "
+        f"{euros(FEE)} fee and {result} {euros(abs(profit))} on the trade.",
+        portfolio=name, side="sell", shares=1, open_cents=bar.open, price_cents=price,
+        half_spread_cents=HALF_SPREAD, slippage_cents=SLIPPAGE, fee_cents=FEE,
+        proceeds_cents=proceeds, profit_cents=profit, cash_cents=portfolio.cash,
+    )
+
+
+def replay(bars, headlines, record, *, scripted_buy=False, exit_time=EXIT_TIME):
     portfolios = {"baseline": Portfolio(), "scripted": Portfolio()}
-    pending_buys = []
-    session = None
-    session_high = None
     previous_high = None
-    alerted = False
     latest_headline = None
     remaining_headlines = iter(sorted(headlines, key=lambda item: item.available_at))
     next_headline = next(remaining_headlines, None)
 
-    for bar in bars:
-        if bar.opened_at.date() != session:
-            session = bar.opened_at.date()
-            previous_high, session_high = session_high, None
-            alerted = False
+    # Each date starts with a fresh alert and buy queue. Holdings carry over.
+    for session, session_bars in groupby(bars, key=lambda bar: bar.opened_at.date()):
+        session_high = 0
+        alerted = False
+        pending_buys = []
+        saw_exit_bar = False
 
-        # A buy recorded at the previous close first becomes eligible here.
-        for name in pending_buys:
-            portfolio = portfolios[name]
-            price = bar.open + HALF_SPREAD + SLIPPAGE
-            total_cost = price + FEE
-            if total_cost > portfolio.cash:
-                record(
-                    bar.opened_at, "unfilled",
-                    f"{name} has {euros(portfolio.cash)} cash and needs {euros(total_cost)} to buy.",
-                    portfolio=name, reason="insufficient_cash",
-                    cash_cents=portfolio.cash, required_cents=total_cost,
-                )
+        for bar in session_bars:
+            # A gap can take a queued buy past the entry cutoff.
+            for name in pending_buys:
+                if bar.opened_at.time() >= exit_time:
+                    record(
+                        bar.opened_at, "unfilled",
+                        f"{name} skipped the buy because the exit time has arrived.",
+                        portfolio=name, side="buy", reason="entry_cutoff",
+                    )
+                else:
+                    fill_buy(name, portfolios[name], bar, record)
+            pending_buys.clear()
+
+            if bar.opened_at.time() == exit_time:
+                saw_exit_bar = True
+                for name, portfolio in portfolios.items():
+                    if portfolio.shares:
+                        sell_at_exit(name, portfolio, bar, record)
+
+            while next_headline and next_headline.available_at <= bar.closed_at:
+                latest_headline = next_headline
+                record(latest_headline.available_at, "headline", latest_headline.text)
+                next_headline = next(remaining_headlines, None)
+
+            session_high = max(session_high, bar.high)
+            if alerted or previous_high is None or bar.close <= previous_high:
                 continue
-            portfolio.cash -= total_cost
-            portfolio.shares += 1
+
+            alerted = True
             record(
-                bar.opened_at, "fill",
-                f"{name} bought 1 share at {euros(price)} with a {euros(FEE)} fee.",
-                portfolio=name, shares=1, open_cents=bar.open, price_cents=price,
-                half_spread_cents=HALF_SPREAD, slippage_cents=SLIPPAGE,
-                fee_cents=FEE, cash_cents=portfolio.cash,
+                bar.closed_at, "alert",
+                f"Close {euros(bar.close)} broke the previous session high of {euros(previous_high)}.",
+                close_cents=bar.close, previous_high_cents=previous_high,
+                exit_time=exit_time.isoformat(), headline_window_seconds=int(HEADLINE_WINDOW.total_seconds()),
             )
-        pending_buys.clear()
+            if latest_headline and bar.closed_at - latest_headline.available_at > HEADLINE_WINDOW:
+                latest_headline = None
 
-        while next_headline and next_headline.available_at <= bar.closed_at:
-            latest_headline = next_headline
-            record(latest_headline.available_at, "headline", latest_headline.text)
-            next_headline = next(remaining_headlines, None)
+            for name, portfolio in portfolios.items():
+                target = 1
+                reason = "The breakout rule calls for one share."
+                if bar.closed_at.date() != session or bar.closed_at.time() >= exit_time:
+                    target = portfolio.shares
+                    reason = "It is too late to enter before the scheduled exit."
+                elif name == "scripted" and latest_headline and not scripted_buy:
+                    target = portfolio.shares
+                    reason = "The scripted decision skips this breakout after a recent headline."
+                elif name == "scripted" and scripted_buy:
+                    reason = "The scripted decision allows this breakout."
+                record(
+                    bar.closed_at, "decision",
+                    f"{name} targets {share_count(target)}. {reason}",
+                    portfolio=name, target_shares=target, reason=reason,
+                    headline_available_at=(
+                        latest_headline.available_at.isoformat()
+                        if name == "scripted" and latest_headline else None
+                    ),
+                )
+                if target > portfolio.shares:
+                    pending_buys.append(name)
 
-        session_high = bar.high if session_high is None else max(session_high, bar.high)
-        if alerted or previous_high is None or bar.close <= previous_high:
-            continue
-
-        alerted = True
-        record(
-            bar.closed_at, "alert",
-            f"Close {euros(bar.close)} broke the previous session high of {euros(previous_high)}.",
-            close_cents=bar.close, previous_high_cents=previous_high,
-        )
-        for name, portfolio in portfolios.items():
-            target = 1
-            reason = "The breakout rule calls for one share."
-            if name == "scripted" and latest_headline and not scripted_buy:
-                target = portfolio.shares
-                reason = "The scripted decision skips this breakout after seeing a headline."
-            elif name == "scripted" and scripted_buy:
-                reason = "The scripted decision allows this breakout."
-            buy = target > portfolio.shares
+        # A missing bar must never move a sale to a different opening price.
+        previous_high = session_high
+        for name in pending_buys:
             record(
-                bar.closed_at, "decision",
-                f"{name} targets {share_count(target)}. {reason}",
-                portfolio=name, target_shares=target, reason=reason,
-                headline_available_at=(
-                    latest_headline.available_at.isoformat()
-                    if name == "scripted" and latest_headline else None
-                ),
+                bar.closed_at, "unfilled", f"{name} has no next bar this session to fill at.",
+                portfolio=name, side="buy", reason="session_ended",
             )
-            if buy:
-                pending_buys.append(name)
+        if not saw_exit_bar:
+            for name, portfolio in portfolios.items():
+                if portfolio.shares:
+                    record(
+                        bar.closed_at, "unfilled",
+                        f"{name} still holds 1 share. The {exit_time:%H:%M} exit bar is missing.",
+                        portfolio=name, side="sell", reason="missing_exit_bar",
+                        scheduled_time=exit_time.isoformat(), shares=portfolio.shares,
+                    )
 
     last_bar = bars[-1]
-    for name in pending_buys:
-        record(last_bar.closed_at, "unfilled", f"{name} has no next bar to fill at.", portfolio=name)
     for name, portfolio in portfolios.items():
         value = portfolio.cash + portfolio.shares * last_bar.close
         record(
@@ -197,6 +262,13 @@ def replay(bars, headlines, record, *, scripted_buy=False):
             portfolio=name, cash_cents=portfolio.cash, shares=portfolio.shares,
             mark_cents=last_bar.close, value_cents=value,
         )
+
+
+def parse_exit_time(value):
+    try:
+        return datetime.strptime(value, "%H:%M").time()
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("use market-local HH:MM, for example 17:25") from error
 
 
 def main():
@@ -210,6 +282,10 @@ def main():
         help="headline CSV with availability timestamps",
     )
     parser.add_argument("--db", default="replay.sqlite3", help="SQLite file to retain replay runs")
+    parser.add_argument(
+        "--exit-time", type=parse_exit_time, default=EXIT_TIME,
+        help=f"scheduled sell at this market-local bar open (HH:MM, default {EXIT_TIME:%H:%M})",
+    )
     parser.add_argument("--scripted-buy", action="store_true", help="Let both portfolios buy")
     args = parser.parse_args()
     try:
@@ -247,7 +323,7 @@ def main():
                 (run_id, at.isoformat(), kind, message, json.dumps(details)),
             )
 
-        replay(bars, headlines, record, scripted_buy=args.scripted_buy)
+        replay(bars, headlines, record, scripted_buy=args.scripted_buy, exit_time=args.exit_time)
 
     print(f"Replay {run_id} | Each portfolio starts with {euros(STARTING_CASH)}")
     for at, kind, message in connection.execute(
