@@ -22,7 +22,8 @@ SAMPLE_DIR = Path(__file__).resolve().parent
 
 
 def euros(cents):
-    return f"€{Decimal(cents) / 100:.2f}"
+    sign = "-" if cents < 0 else ""
+    return f"{sign}€{Decimal(abs(cents)) / 100:.2f}"
 
 
 def share_count(shares):
@@ -52,6 +53,37 @@ class Portfolio:
     cash: int = STARTING_CASH
     shares: int = 0
     entry_cost: int = 0  # Includes the buy fee.
+    completed_trades: int = 0
+    peak_value: int = STARTING_CASH
+    max_drawdown: int = 0
+
+    def value_at(self, price):
+        return self.cash + self.shares * price
+
+    def mark_close(self, price):
+        value = self.value_at(price)
+        self.peak_value = max(self.peak_value, value)
+        self.max_drawdown = max(self.max_drawdown, self.peak_value - value)
+
+    def summary(self, last_close):
+        # Each completed trade has two fills. An open share has only its buy.
+        fills = 2 * self.completed_trades + self.shares
+        fees = fills * FEE
+        spread = fills * HALF_SPREAD
+        slippage = fills * SLIPPAGE
+        value = self.value_at(last_close)
+        change = value - STARTING_CASH
+        return {
+            "completed_trades": self.completed_trades,
+            "value_cents": value,
+            "net_change_cents": change,
+            "net_return": change / STARTING_CASH,
+            "fees_cents": fees,
+            "spread_cents": spread,
+            "slippage_cents": slippage,
+            "total_costs_cents": fees + spread + slippage,
+            "max_drawdown_cents": self.max_drawdown,
+        }
 
 
 def csv_rows(path, columns):
@@ -150,6 +182,7 @@ def sell_at_exit(name, portfolio, bar, record):
     portfolio.cash += proceeds
     portfolio.shares = 0
     portfolio.entry_cost = 0
+    portfolio.completed_trades += 1
     result = "gained" if profit >= 0 else "lost"
     record(
         bar.opened_at, "fill",
@@ -159,10 +192,13 @@ def sell_at_exit(name, portfolio, bar, record):
         half_spread_cents=HALF_SPREAD, slippage_cents=SLIPPAGE, fee_cents=FEE,
         proceeds_cents=proceeds, profit_cents=profit, cash_cents=portfolio.cash,
     )
+    return profit
 
 
 def replay(bars, headlines, record, *, scripted_buy=False, exit_time=EXIT_TIME):
     portfolios = {"baseline": Portfolio(), "scripted": Portfolio()}
+    skipped_trades = []
+    open_skipped_trade = None
     previous_high = None
     latest_headline = None
     remaining_headlines = iter(sorted(headlines, key=lambda item: item.available_at))
@@ -173,6 +209,7 @@ def replay(bars, headlines, record, *, scripted_buy=False, exit_time=EXIT_TIME):
         session_high = 0
         alerted = False
         pending_buys = []
+        skip_headline = None
         saw_exit_bar = False
 
         for bar in session_bars:
@@ -185,20 +222,36 @@ def replay(bars, headlines, record, *, scripted_buy=False, exit_time=EXIT_TIME):
                         portfolio=name, side="buy", reason="entry_cutoff",
                     )
                 else:
-                    fill_buy(name, portfolios[name], bar, record)
+                    portfolio = portfolios[name]
+                    fill_buy(name, portfolio, bar, record)
+                    if name == "baseline" and portfolio.shares and skip_headline:
+                        open_skipped_trade = {
+                            "entry_at": bar.opened_at.isoformat(),
+                            "headline": skip_headline.text,
+                            "headline_available_at": skip_headline.available_at.isoformat(),
+                            "profit_cents": None,
+                        }
+                        skipped_trades.append(open_skipped_trade)
             pending_buys.clear()
 
             if bar.opened_at.time() == exit_time:
                 saw_exit_bar = True
                 for name, portfolio in portfolios.items():
                     if portfolio.shares:
-                        sell_at_exit(name, portfolio, bar, record)
+                        profit = sell_at_exit(name, portfolio, bar, record)
+                        if name == "baseline" and open_skipped_trade and profit is not None:
+                            open_skipped_trade["profit_cents"] = profit
+                            open_skipped_trade["exit_at"] = bar.opened_at.isoformat()
+                            open_skipped_trade = None
 
             while next_headline and next_headline.available_at <= bar.closed_at:
                 latest_headline = next_headline
                 record(latest_headline.available_at, "headline", latest_headline.text)
                 next_headline = next(remaining_headlines, None)
 
+            # Include every supplied close, even after the day's first alert.
+            for portfolio in portfolios.values():
+                portfolio.mark_close(bar.close)
             session_high = max(session_high, bar.high)
             if alerted or previous_high is None or bar.close <= previous_high:
                 continue
@@ -219,7 +272,10 @@ def replay(bars, headlines, record, *, scripted_buy=False, exit_time=EXIT_TIME):
                 if bar.closed_at.date() != session or bar.closed_at.time() >= exit_time:
                     target = portfolio.shares
                     reason = "It is too late to enter before the scheduled exit."
+                elif portfolio.shares:
+                    reason = "The portfolio already holds one share."
                 elif name == "scripted" and latest_headline and not scripted_buy:
+                    skip_headline = latest_headline
                     target = portfolio.shares
                     reason = "The scripted decision skips this breakout after a recent headline."
                 elif name == "scripted" and scripted_buy:
@@ -254,14 +310,44 @@ def replay(bars, headlines, record, *, scripted_buy=False, exit_time=EXIT_TIME):
                     )
 
     last_bar = bars[-1]
+    summaries = {}
     for name, portfolio in portfolios.items():
-        value = portfolio.cash + portfolio.shares * last_bar.close
+        summary = portfolio.summary(last_bar.close)
+        summaries[name] = summary
+        if name == "scripted":
+            summary["skipped_trades"] = skipped_trades
         record(
             last_bar.closed_at, "ending_value",
-            f"{name} ends at {euros(value)} with {share_count(portfolio.shares)}.",
+            f"{name} ends at {euros(summary['value_cents'])} with {share_count(portfolio.shares)}.",
             portfolio=name, cash_cents=portfolio.cash, shares=portfolio.shares,
-            mark_cents=last_bar.close, value_cents=value,
+            mark_cents=last_bar.close, **summary,
         )
+    return summaries
+
+
+def print_summary(summaries):
+    baseline = summaries["baseline"]
+    scripted = summaries["scripted"]
+    print(f"\n{'Replay summary':<24}{'Baseline':>14}{'Scripted':>14}")
+    print(f"{'Completed trades':<24}{baseline['completed_trades']:>14}{scripted['completed_trades']:>14}")
+    for label, key in [
+        ("Ending value", "value_cents"),
+        ("Net change", "net_change_cents"),
+        ("Fees", "fees_cents"),
+        ("Spread", "spread_cents"),
+        ("Slippage", "slippage_cents"),
+        ("Total trading costs", "total_costs_cents"),
+        ("Maximum drawdown", "max_drawdown_cents"),
+    ]:
+        print(f"{label:<24}{euros(baseline[key]):>14}{euros(scripted[key]):>14}")
+    print(f"{'Net return':<24}{baseline['net_return']:>14.3%}{scripted['net_return']:>14.3%}")
+
+    skipped = scripted["skipped_trades"]
+    print(f"\nTrades the scripted portfolio skipped because of news ({len(skipped)})")
+    for trade in skipped:
+        profit = trade["profit_cents"]
+        outcome = "still open" if profit is None else f"{euros(profit)} net"
+        print(f"  {trade['entry_at']}  Baseline {outcome}  {trade['headline']}")
 
 
 def parse_exit_time(value):
@@ -323,7 +409,7 @@ def main():
                 (run_id, at.isoformat(), kind, message, json.dumps(details)),
             )
 
-        replay(bars, headlines, record, scripted_buy=args.scripted_buy, exit_time=args.exit_time)
+        summaries = replay(bars, headlines, record, scripted_buy=args.scripted_buy, exit_time=args.exit_time)
 
     print(f"Replay {run_id} | Each portfolio starts with {euros(STARTING_CASH)}")
     for at, kind, message in connection.execute(
@@ -332,6 +418,7 @@ def main():
     ):
         print(f"{at}  {kind:>12}  {message}")
     connection.close()
+    print_summary(summaries)
 
 
 if __name__ == "__main__":
