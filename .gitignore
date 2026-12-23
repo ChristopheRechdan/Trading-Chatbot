@@ -12,5 +12,11 @@ __pycache__/
 # Jupyter notebooks cache
 .ipynb_checkpoints/
 
-# Local replay database
+# Local SQLite databases
 /replay.sqlite3
+/prices.sqlite3
+/prices.sqlite3-*
+
+# Local price collector output
+/collect_prices.log
+/collect_prices.err.log
